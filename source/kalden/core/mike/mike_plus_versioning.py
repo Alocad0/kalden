@@ -64,6 +64,21 @@ def _identity(row: dict[str, object], keys: Sequence[str]) -> str:
                       separators=(",", ":"), ensure_ascii=False)
 
 
+def _readonly_uri(path: Path) -> str:
+    """Construct a read-only SQLite URI, including Windows UNC paths.
+
+    pathlib.as_uri() represents a UNC path as file://server/share/file.sqlite.
+    Standard SQLite builds reject non-local URI authorities such as 'server'.
+    The equivalent file:////server/share/file.sqlite form has an empty URI
+    authority, while retaining the //server/share UNC pathname on Windows.
+    Using as_uri() preserves percent-encoding for #, ?, spaces and Unicode.
+    """
+    uri = path.as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri[len("file://"):]
+    return uri + "?mode=ro"
+
+
 @contextmanager
 def _source_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
     """Use SQLite backup API to include committed WAL contents consistently.
@@ -73,11 +88,11 @@ def _source_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
     """
     with tempfile.TemporaryDirectory(prefix="kalden-versioning-") as folder:
         target = Path(folder) / "snapshot.sqlite"
-        uri = db_path.resolve().as_uri() + "?mode=ro"
+        uri = _readonly_uri(db_path.resolve())
         with sqlite3.connect(uri, uri=True, timeout=10) as source:
             with sqlite3.connect(target) as backup:
                 source.backup(backup, pages=256, sleep=0.05)
-        with sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True) as snapshot:
+        with sqlite3.connect(_readonly_uri(target), uri=True) as snapshot:
             snapshot.row_factory = sqlite3.Row
             yield snapshot
 
