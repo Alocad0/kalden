@@ -41,23 +41,30 @@ class QARule:
     description: str
     requires: tuple[str, ...]
     geometry_type: str
+    gpkg_layer_name: str  # Human-readable issue layer; never use as a rule key.
 
 
 _NETWORK = ("nodes", "links", "pumps", "weirs")
 RULES = MappingProxyType({rule.rule_id: rule for rule in (
     QARule(NODE_LEVEL, "Ground level > invert level", "nodes", "error",
-           "Ground level must be strictly above node invert.", ("nodes",), "Point"),
+           "Ground level must be strictly above node invert.", ("nodes",), "Point",
+           "Nodes - Ground level at or below invert"),
     QARule(PIPE_SLOPE, "Pipe slope > 0", "links", "warning",
-           "Positive geometric slope in the modelled From-to direction.", ("nodes", "links"), "LineString"),
+           "Positive geometric slope in the modelled From-to direction.", ("nodes", "links"), "LineString",
+           "Pipes - Non-positive slope"),
     QARule(PIPE_DIAMETER, "No downstream diameter reduction", "links", "warning",
-           "Compare the downstream circular pipe with the largest incoming circular pipe at non-splitting junctions.", _NETWORK, "LineString"),
+           "Compare the downstream circular pipe with the largest incoming circular pipe at non-splitting junctions.", _NETWORK, "LineString",
+           "Pipes - Downstream diameter reduction"),
     QARule(TOPO_DISCONNECTED, "Disconnected network components", "nodes", "warning",
-           "Flag nodes outside the reference weakly connected network component and isolated nodes.", _NETWORK, "Point"),
+           "Flag nodes outside the reference weakly connected network component and isolated nodes.", _NETWORK, "Point",
+           "Topology - Disconnected nodes"),
     QARule(TOPO_CYCLE, "Directed network cycles", "nodes", "warning",
-           "Flag nodes participating in directed cycles, including self-loops.", _NETWORK, "Point"),
+           "Flag nodes participating in directed cycles, including self-loops.", _NETWORK, "Point",
+           "Topology - Nodes in directed cycles"),
     QARule(CATCH_UNCONNECTED, "Unconnected catchments", "catchments", "error",
            "Each catchment must have at least one valid connection to a resolved node or active link.",
-           ("nodes", "links", "catchments", "catchment_connections"), "Polygon"),
+           ("nodes", "links", "catchments", "catchment_connections"), "Polygon",
+           "Catchments - No valid connection"),
 )})
 STATUSES = ("PASS", "FAIL", "NOT_EVALUATED", "SKIPPED")
 CHECK_COLUMNS = (
@@ -152,6 +159,7 @@ class MPlusQAReport:
                 outcome = "PASS"
             rows.append(dict(source_model=self.source_model, run_at_utc=self.run_at_utc,
                              scenario=self.scenario, rule_id=rule_id, layer=rule.layer,
+                             gpkg_layer_name=rule.gpkg_layer_name,
                              description=rule.title, severity=rule.severity, outcome=outcome,
                              total=len(records), **{status.lower(): int(counts.get(status, 0)) for status in STATUSES},
                              located_issues=located, unlocated_issues=issues-located,
@@ -183,6 +191,8 @@ class MPlusQAReport:
     def to_geopackage(self, path: str | PathLike[str], *, overwrite: bool = False) -> list[str]:
         """Write a complete report, including empty rule layers and qa_summary.
 
+        Human-readable layer names come from the rule registry; qa_summary
+        maps each stable rule_id to its actual gpkg_layer_name.
         Findings without usable geometry are retained as null-geometry rows.
         The file is staged beside the destination; existing outputs are not
         replaced unless overwrite=True and *every* layer was written.
@@ -203,7 +213,11 @@ class MPlusQAReport:
                 raise RuntimeError(f"Destination appears active or needs SQLite recovery: {existing}")
         refuse_active_sidecars()
         path.parent.mkdir(parents=True, exist_ok=True)
-        names = [rule_id.lower() for rule_id in self.selected_rules]
+        names = [RULES[rule_id].gpkg_layer_name for rule_id in self.selected_rules]
+        # GeoPackage table names are case-insensitive. Keep the summary reserved.
+        folded = {name.casefold() for name in names}
+        if any(not name.strip() for name in names) or len(folded) != len(names) or "qa_summary" in folded:
+            raise ValueError("QA GeoPackage layer names must be nonblank, unique and not qa_summary.")
         with TemporaryDirectory(prefix=".kalden_qa_", dir=path.parent) as temp:
             staged = Path(temp) / "qa.gpkg"
             for rule_id, name in zip(self.selected_rules, names):
