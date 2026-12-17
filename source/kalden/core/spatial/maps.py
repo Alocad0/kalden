@@ -294,9 +294,24 @@ def build_folium_map(
         center = [0.0, 0.0]
     start_location = list(location) if location is not None else center
     start_zoom = int(zoom_start) if bounds or location is not None else 2
-    result = folium.Map(location=start_location, zoom_start=start_zoom,
-                        tiles=tiles, attr=tile_attribution, control_scale=True,
-                        prefer_canvas=prefer_canvas)
+    result = folium.Map(
+        location=start_location,
+        zoom_start=start_zoom,
+        tiles=None,
+        control_scale=True,
+        prefer_canvas=prefer_canvas,
+    )
+
+    if tiles is not None:
+        folium.TileLayer(
+            tiles=tiles,
+            attr=tile_attribution,
+            name="Basemap",
+            overlay=True,
+            control=True,
+            show=True,
+        ).add_to(result)
+        
     if title is not None:
         result.get_root().title = escape(str(title), quote=True)
     for name, layer, data, tooltip, popup, keys in prepared:
