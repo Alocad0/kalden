@@ -1,4 +1,5 @@
 """End-to-end regression using the real Kalden reader and a synthetic SQLite model."""
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import hashlib
@@ -6,11 +7,13 @@ import sqlite3
 import unittest
 
 from kalden.core.mike.mike_plus import MPlusModel
-from kalden.core.mike.mike_plus_qa import validate_model, validate_topology, NODE_LEVEL, PIPE_DIAMETER, CATCH_UNCONNECTED
+from kalden.core.mike.mike_plus_qa import (
+    CATCH_UNCONNECTED, NODE_LEVEL, PIPE_DIAMETER, RULES, validate_model, validate_topology,
+)
 
 
 def create_model(path):
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.executescript('''
         CREATE TABLE m_ScenarioManagementScenario (muid, name, parent, alternatives);
         INSERT INTO m_ScenarioManagementScenario VALUES ('scenario1','Proposed',NULL,'1');
@@ -53,8 +56,15 @@ class TestRealKaldenReader(unittest.TestCase):
             self.assertFalse(proposed.rule_errors)
             out = Path(tmp) / "qa.gpkg"
             proposed.to_geopackage(out)
-            self.assertEqual(len(fiona.listlayers(out)), 7)
-            self.assertEqual(gpd.read_file(out, layer="pipe_002").asset_id.tolist(), ["p2"])
+            with fiona.open(out, layer="qa_summary") as summary:
+                layers = {
+                    row.properties["rule_id"]: row.properties["gpkg_layer_name"]
+                    for row in summary
+                }
+            self.assertEqual(layers, {key: rule.gpkg_layer_name for key, rule in RULES.items()})
+            self.assertEqual(set(fiona.listlayers(out)), {*layers.values(), "qa_summary"})
+            pipes = gpd.read_file(out, layer=layers[PIPE_DIAMETER])
+            self.assertEqual(pipes.asset_id.tolist(), ["p2"])
             # The topology wrapper follows the same scenario-resolved frames.
             topology = MPlusModel(path).fetch_topology("Proposed", validate=False)
             topo_report = validate_topology(topology)

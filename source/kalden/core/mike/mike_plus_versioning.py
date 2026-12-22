@@ -6,7 +6,7 @@ All history is stored in a separate SQLite database. No MIKE+ schema writes.
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -89,10 +89,14 @@ def _source_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
     with tempfile.TemporaryDirectory(prefix="kalden-versioning-") as folder:
         target = Path(folder) / "snapshot.sqlite"
         uri = _readonly_uri(db_path.resolve())
-        with sqlite3.connect(uri, uri=True, timeout=10) as source:
-            with sqlite3.connect(target) as backup:
-                source.backup(backup, pages=256, sleep=0.05)
-        with sqlite3.connect(_readonly_uri(target), uri=True) as snapshot:
+        # SQLite's connection context manager ends a transaction but leaves the
+        # file open. Release both handles to the snapshot before folder cleanup.
+        with (
+            closing(sqlite3.connect(uri, uri=True, timeout=10)) as source,
+            closing(sqlite3.connect(target)) as backup,
+        ):
+            source.backup(backup, pages=256, sleep=0.05)
+        with closing(sqlite3.connect(_readonly_uri(target), uri=True)) as snapshot:
             snapshot.row_factory = sqlite3.Row
             yield snapshot
 
@@ -132,9 +136,15 @@ class MikePlusVersioning:
         if not self.tables:
             raise ValueError("At least one table must be selected")
 
-    def _store(self) -> sqlite3.Connection:
+    @contextmanager
+    def _store(self) -> Iterator[sqlite3.Connection]:
         self.history_path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.history_path, timeout=30)
+        with closing(sqlite3.connect(self.history_path, timeout=30)) as db:
+            self._initialize_store(db)
+            yield db
+
+    @staticmethod
+    def _initialize_store(db: sqlite3.Connection) -> None:
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript("""
             CREATE TABLE IF NOT EXISTS configuration (
@@ -168,7 +178,6 @@ class MikePlusVersioning:
             CREATE INDEX IF NOT EXISTS ix_changes_checkpoint
                 ON changes(checkpoint_id);
         """)
-        return db
 
     @staticmethod
     def _key_columns(source: sqlite3.Connection, table: str) -> tuple[str, ...]:
@@ -191,7 +200,7 @@ class MikePlusVersioning:
         """
         output: list[Change] = []
         with _source_snapshot(self.db_path) as source, self._store() as store:
-            try:
+            with store:
                 store.execute("BEGIN IMMEDIATE")
                 config = json.dumps(self.tables)
                 previous = store.execute(
@@ -262,10 +271,6 @@ class MikePlusVersioning:
                     )
                 store.execute("UPDATE checkpoints SET changes=? WHERE id=?",
                               (len(output), checkpoint_id))
-                store.commit()
-            except Exception:
-                store.rollback()
-                raise
         return output
 
     def checkpoints(self) -> list[dict]:

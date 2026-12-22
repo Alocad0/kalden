@@ -13,6 +13,8 @@ from kalden.core.mike.mike_plus_qa import (
 
 
 ORIGINAL_RULES = (NODE_LEVEL, PIPE_SLOPE)
+LAYER_NAMES = {rule.rule_id: rule.gpkg_layer_name for rule in list_rules()}
+
 
 def validate_frames(*args, **kwargs):
     return _validate_frames(*args, rules=ORIGINAL_RULES, **kwargs)
@@ -166,9 +168,11 @@ class TestMPlusQA(unittest.TestCase):
         self.assertEqual(report.spatial["nodes"].asset_id.tolist(), ["B"])
         with TemporaryDirectory() as temp:
             path = Path(temp) / "issues.gpkg"
-            self.assertEqual(report.to_geopackage(path), ["node_001", "pipe_001", "qa_summary"])
-            self.assertEqual(gpd.read_file(path, layer="pipe_001").asset_id.tolist(), ["flat"])
-            self.assertEqual(gpd.read_file(path, layer="node_001").asset_id.tolist(), ["B"])
+            node_layer = LAYER_NAMES[NODE_LEVEL]
+            pipe_layer = LAYER_NAMES[PIPE_SLOPE]
+            self.assertEqual(report.to_geopackage(path), [node_layer, pipe_layer, "qa_summary"])
+            self.assertEqual(gpd.read_file(path, layer=pipe_layer).asset_id.tolist(), ["flat"])
+            self.assertEqual(gpd.read_file(path, layer=node_layer).asset_id.tolist(), ["B"])
         invalid = validate_frames(n.to_crs(4326), l.to_crs(4326))
         self.assertEqual(set(invalid.for_layer("links").status), {"NOT_EVALUATED"})
 
@@ -350,17 +354,18 @@ class TestExtendedQA(unittest.TestCase):
         frames["nodes"] = gpd.GeoDataFrame(frames["nodes"], geometry=[Point(i, 0) for i in range(12)], crs=2056)
         frames["links"] = gpd.GeoDataFrame(frames["links"], geometry=[LineString([(0, 0), (1, 1)])] * len(frames["links"]), crs=2056)
         frames["catchments"] = gpd.GeoDataFrame(frames["catchments"], geometry=[None] + [Polygon([(0, 0), (0, 1), (1, 1)])] * 9, crs=2056)
-        # Put a null geometry on a known finding, and force a rule schema error.
+        # A finding without geometry must still appear in the exported layer.
         frames["catchments"].loc[frames["catchments"].MUID == "none", "geometry"] = None
-        r = _validate_frames(**frames, rules=[NODE_LEVEL, PIPE_SLOPE, PIPE_DIAMETER, CATCH_UNCONNECTED])
+        rules = [NODE_LEVEL, PIPE_SLOPE, PIPE_DIAMETER, CATCH_UNCONNECTED]
+        r = _validate_frames(**frames, rules=rules)
         with TemporaryDirectory() as temp:
             out = Path(temp) / "qa.gpkg"
-            self.assertEqual(r.to_geopackage(out), ["node_001", "pipe_001", "pipe_002", "catch_002", "qa_summary"])
-            with fiona.open(out, layer="node_001") as layer:
+            self.assertEqual(r.to_geopackage(out), [LAYER_NAMES[key] for key in rules] + ["qa_summary"])
+            with fiona.open(out, layer=LAYER_NAMES[NODE_LEVEL]) as layer:
                 self.assertEqual(len(layer), 0)
                 self.assertEqual(layer.schema["geometry"], "Point")
-            catch = gpd.read_file(out, layer="catch_002")
-            self.assertTrue(catch.loc[catch.asset_id == "none", "geometry"].isna().all())
+            catch = gpd.read_file(out, layer=LAYER_NAMES[CATCH_UNCONNECTED])
+            self.assertEqual(catch.loc[catch.asset_id == "none", "geometry"].tolist(), [None])
             with fiona.open(out, layer="qa_summary") as layer:
                 rows = {feature.properties["rule_id"]: dict(feature.properties) for feature in layer}
                 self.assertEqual(rows[NODE_LEVEL]["outcome"], "PASS")
@@ -384,7 +389,7 @@ class TestExtendedQA(unittest.TestCase):
             marker.unlink()
             clean = _validate_frames(nodes=frames["nodes"], rules=[NODE_LEVEL])
             clean.to_geopackage(out, overwrite=True)
-            self.assertEqual(set(fiona.listlayers(out)), {"node_001", "qa_summary"})
+            self.assertEqual(set(fiona.listlayers(out)), {LAYER_NAMES[NODE_LEVEL], "qa_summary"})
 
     def test_error_rule_still_exports_empty_layer(self):
         import fiona
@@ -395,7 +400,10 @@ class TestExtendedQA(unittest.TestCase):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "qa.gpkg"
             r.to_geopackage(path)
-            self.assertEqual(set(fiona.listlayers(path)), {"node_001", "catch_002", "qa_summary"})
+            self.assertEqual(
+                set(fiona.listlayers(path)),
+                {LAYER_NAMES[NODE_LEVEL], LAYER_NAMES[CATCH_UNCONNECTED], "qa_summary"},
+            )
             with fiona.open(path, layer="qa_summary") as layer:
                 self.assertEqual({f.properties["outcome"] for f in layer}, {"ERROR"})
 

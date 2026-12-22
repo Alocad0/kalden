@@ -2,7 +2,6 @@ import sqlite3
 from pathlib import Path
 
 import geopandas as gpd
-import networkx as nx
 import pandas as pd
 import pytest
 from shapely.geometry import LineString, Point, Polygon
@@ -163,44 +162,52 @@ def test_build_catchment_connection_geometry_uses_centroid() -> None:
     assert list(geometry.coords) == [(1.0, 1.0), (4.0, 1.0)]
 
 
-def test_fetch_topology_includes_weirs() -> None:
+def test_fetch_topology_includes_links_pumps_and_weirs() -> None:
     model = object.__new__(MPlusModel)
+
+    def edge(asset_id: str) -> gpd.GeoDataFrame:
+        return gpd.GeoDataFrame(
+            {"MUID": [asset_id], "FromNodeID": ["N1"], "ToNodeID": ["N2"]},
+            geometry=[LineString([(0, 0), (1, 0)])],
+            crs="EPSG:2056",
+        )
+
     spatial_tables = {
-        table_name: gpd.GeoDataFrame(
-            {"MUID": []},
-            geometry=gpd.GeoSeries([], crs="EPSG:2056"),
-        )
-        for table_name in (
-            "msm_Node",
-            "msm_Link",
-            "msm_Weir",
-            "msm_Catchment",
-        )
+        "msm_Node": gpd.GeoDataFrame(
+            {"MUID": ["N1", "N2"]}, geometry=[Point(0, 0), Point(1, 0)], crs="EPSG:2056",
+        ),
+        "msm_Link": edge("L1"),
+        "msm_Pump": edge("P1"),
+        "msm_Weir": edge("W1"),
+        "msm_Catchment": gpd.GeoDataFrame({"MUID": []}, geometry=[], crs="EPSG:2056"),
     }
     model.fetch_spatial_table = lambda table_name, **kwargs: spatial_tables[
         table_name
     ]
     model.fetch_table = lambda table_name, **kwargs: pd.DataFrame()
-    model._build_topology_graph = lambda nodes, links: nx.MultiDiGraph()
 
-    topology = model.fetch_topology(validate=False)
+    topology = model.fetch_topology()
 
     assert topology.weirs is spatial_tables["msm_Weir"]
+    assert topology.pumps is spatial_tables["msm_Pump"]
+    assert set(topology.graph["N1"]["N2"]) == {
+        ("link", "L1"), ("pump", "P1"), ("weir", "W1"),
+    }
 
 
-def test_validate_catchment_connections_accepts_one_to_one_mapping() -> None:
+def test_validate_catchments_connections_accepts_one_to_one_mapping() -> None:
     catchments = pd.DataFrame({"MUID": ["C1", "C2"]})
     connections = pd.DataFrame({"CatchID": ["C2", "C1"]})
 
-    assert MPlusModel.validate_catchment_connections(catchments, connections)
+    assert MPlusModel.validate_catchments_connections(catchments, connections)
 
 
-def test_validate_catchment_connections_reports_all_mapping_problems() -> None:
+def test_validate_catchments_connections_reports_all_mapping_problems() -> None:
     catchments = pd.DataFrame({"MUID": ["C1", "C2", "C2", None]})
     connections = pd.DataFrame({"CatchID": ["C1", "C1", "C3", None]})
 
     with pytest.raises(ValueError) as exc_info:
-        MPlusModel.validate_catchment_connections(catchments, connections)
+        MPlusModel.validate_catchments_connections(catchments, connections)
 
     message = str(exc_info.value)
     assert "null 'MUID'" in message
