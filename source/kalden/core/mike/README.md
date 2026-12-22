@@ -1,8 +1,24 @@
-# MIKE+ tools — `kalden.core.mike`
+# MIKE and MIKE+ — `kalden.core.mike`
 
-Read, inspect, compare, and track changes in MIKE+ collection-system (CS) models stored in SQLite/SpatiaLite databases.
+Process MIKE time series and MIKE 1D results, and read, inspect, validate,
+compare and track changes in MIKE+ collection-system (CS) models.
 
-This guide covers three complementary modules:
+## Module overview
+
+| Module | Main API | Purpose |
+| --- | --- | --- |
+| [`timeseries.py`](timeseries.py) | `Dfs0`, `EUM`, `download_template()` | Read, validate, rewrite and inspect DFS0 files and EUM metadata |
+| [`csv_to_dfs0.py`](csv_to_dfs0.py) | `run()`, `run_one()` | Excel-configured CSV-to-DFS0 conversion |
+| [`res1d.py`](res1d.py) | `Res1D` | Lazy result reading, per-series caching, spatial summaries and hydraulic estimates |
+| [`res1d_widgets.py`](res1d_widgets.py) | `res1d_timeseries_widget()`, `res1d_summary_export_widget()` | Interactive Jupyter exploration and GeoPackage export |
+| [`mike_plus.py`](mike_plus.py) | `MPlusModel`, `MPlusTopology` | Scenario-aware reading, topology and upstream analysis |
+| [`mike_plus_qa.py`](mike_plus_qa.py) | `list_rules()`, `validate_model()`, `MPlusQAReport` | Read-only scenario-aware QA and issue reporting |
+| [`mike_plus_compare.py`](mike_plus_compare.py) | `compare_topologies()`, `compare_models()` | Scenario and model comparison |
+| [`mike_plus_versioning.py`](mike_plus_versioning.py) | `MikePlusVersioning` | Checkpoint-based audit of database changes |
+| [`spatialite_blob.py`](spatialite_blob.py) | `decode_spatialite_blob()`, `decode_geometry_value()` | Decode geometry without a native SpatiaLite module |
+
+The detailed MIKE+ model-reading, comparison and versioning guide below
+covers three complementary tools:
 
 | Module | Main entry point | Purpose |
 | --- | --- | --- |
@@ -17,6 +33,10 @@ This guide covers three complementary modules:
 ## Contents
 
 - [Installation and imports](#installation-and-imports)
+- [DFS0 time series](#dfs0-time-series)
+- [CSV-to-DFS0 conversion](#csv-to-dfs0-conversion)
+- [RES1D results](#res1d-results)
+- [MIKE+ quality assurance](#mike-quality-assurance)
 - [1. Read a MIKE+ model](#1-read-a-mike-model)
 - [2. Scenarios and scenario-aware tables](#2-scenarios-and-scenario-aware-tables)
 - [3. Extract topology and run upstream analysis](#3-extract-topology-and-run-upstream-analysis)
@@ -28,16 +48,13 @@ This guide covers three complementary modules:
 
 ## Installation and imports
 
-From the repository root (Python **3.12+** on the current `dev-codex` branch):
+From the repository root (Python **3.12+**):
 
 ```bash
-git clone https://github.com/Alocad0/kalden.git
-cd kalden
-git checkout dev-codex
-python -m pip install -e ".[maps]"
+python -m pip install ".[maps,widgets]"
 ```
 
-The `maps` extra installs `folium` and `mapclassify` for interactive upstream maps. The core dependencies (GeoPandas, pandas, NetworkX, Matplotlib, etc.) are declared in `pyproject.toml`. A separate MIKE+ Python API installation is **not** required to read the SQLite files through these three utilities.
+The `maps` extra installs `folium` and `mapclassify` for interactive upstream maps; `widgets` installs the optional notebook widget dependencies. The core dependencies (GeoPandas, pandas, NetworkX, Matplotlib, etc.) are declared in `pyproject.toml`. A separate MIKE+ Python API installation is **not** required for the SQLite-based reader, comparison, QA and versioning utilities.
 
 Import directly from each module (the classes/functions are not currently re-exported by `kalden.core.mike.__init__`):
 
@@ -50,6 +67,142 @@ from kalden.core.mike.mike_plus_versioning import MikePlusVersioning
 ```
 
 All examples use illustrative paths and scenario names; replace these with values from your own model.
+
+## DFS0 time series
+
+`Dfs0` wraps common `mikeio` operations: reading data, conversion to pandas,
+timestamp validation, rewriting, conversion to non-equidistant time steps,
+batch file discovery and duplicate-timestamp scans. `EUM` exposes the
+type/unit catalog for use when defining data items.
+
+```python
+from kalden.core.mike.timeseries import Dfs0, EUM
+
+reader = Dfs0("input.dfs0")
+reader.validate_timestamps()
+df = reader.to_dataframe()
+print(df.head())
+print(EUM.catalog())
+reader.rewrite("output.dfs0")  # does not overwrite existing output by default
+```
+
+Use `convert_to_nonequidistant()` and
+`batch_convert_to_nonequidistant()` when required by downstream MIKE
+workflows. Always verify EUM types, units, and time-step behavior when
+rewriting results.
+
+## CSV-to-DFS0 conversion
+
+The CSV converter is driven by a workbook with `Jobs` and `Items` sheets,
+where enabled jobs define source CSVs, parsing settings and output files,
+and items define the data columns and MIKE metadata.
+
+```python
+from kalden.core.mike.timeseries import download_template
+from kalden.core.mike.csv_to_dfs0 import list_enabled_jobs, run, run_one
+
+config = download_template(
+    "csv_to_dfs0_config_template.xlsx", "config/dfs0_config.xlsx",
+)
+# Fill in the workbook before running the next lines.
+print(list_enabled_jobs(str(config)))
+run(str(config), dry_run=True)
+# Once the dry run succeeds, write all enabled jobs:
+run(str(config), overwrite=False)
+```
+
+`run_one(config_path, job_id, dry_run=True)` validates an individual job.
+The dry run performs parsing and dataset construction without writing
+DFS0 outputs; normal writes protect existing outputs unless overwrite is
+explicitly enabled.
+
+## RES1D results
+
+`Res1D` uses `mikeio1d` to discover available result objects and quantities,
+retrieve time series on demand, and cache requested series. Load modes
+include `auto` (choose by file size), `full` and `filtered`. The reader
+can export aggregated spatial results without loading all series together.
+
+```python
+from kalden.core.mike.res1d import Res1D
+
+res = Res1D("result.res1d", crs="EPSG:2056", load_mode="auto")
+try:
+    print(res.available_object_types())
+    print(res.available_quantities(object_type="node"))
+    ids = res.available_objects(quantity="WaterLevel", object_type="node")
+    if ids:
+        levels = res.read_series("node", ids[0], "WaterLevel")
+
+    # Use quantities present in the actual result file.
+    if "ReachFilling" in res.available_quantities(object_type="reach"):
+        summary = res.summary_gdf("ReachFilling", object_type="reach", reducer="max")
+        res.export_summary_gpkg(
+            "output/results.gpkg", quantity="ReachFilling",
+            object_type="reach", reducer="max", layer_name="reach_filling",
+        )
+finally:
+    res.close()
+```
+
+For multiple series use `combine_series()` or `iter_series()`;
+`warm_cache()` preloads selected series. For reaches with multiple
+chainages, select the inlet, outlet or all columns as appropriate rather
+than assuming one value represents the whole reach. Cache files are kept
+next to the result by default; `reload()` refreshes the reader after the
+result is replaced, and `clear_cache()` removes its cache.
+
+With the `widgets` extra installed, use `res.timeseries_widget()` or
+`res.summary_export_widget()` in Jupyter. The latter supports interactive
+selection and spatial summary export.
+
+### Strickler hydraulic estimates
+
+`add_reach_hydraulics_from_strickler()` estimates circular-pipe hydraulic
+properties from diameter in metres, dimensionless filling ratio (1.0 =
+full), slope in percent, and Strickler coefficient in m^(1/3)/s.
+It returns a copy with wetted area/perimeter, hydraulic radius, velocity,
+discharge, kinetic head and a surcharge flag. The corresponding
+`add_full_pipe_reach_hydraulics_from_strickler()` helper uses full-pipe
+geometry.
+
+These are uniform-flow approximations, not a substitute for a dynamic
+hydraulic simulation. The filled section is capped at full geometry for
+surcharged pipes; velocity head alone does not determine flooding at a
+manhole.
+
+## MIKE+ quality assurance
+
+`mike_plus_qa` evaluates selected scenario-aware, read-only checks on a
+stable SQLite snapshot. The public rule registry includes node-level,
+pipe-slope/diameter, disconnected-network, cycle, and catchment connection
+checks. Use `list_rules()` to see stable IDs and metadata.
+
+```python
+from kalden.core.mike.mike_plus_qa import list_rules, validate_model
+
+for rule in list_rules():
+    print(rule.rule_id)
+
+report = validate_model("Network.sqlite", scenario="Base", crs="EPSG:2056")
+print(report.summary)
+print(report.issues)
+report.to_csv("output/qa")
+report.to_geopackage("output/qa.gpkg", overwrite=False)
+```
+
+Pass `rules=["NODE_001", "PIPE_001"]` to run only specified rules, or omit
+`rules` for the full registered set. `report.checks` contains individual
+outcomes; `report.spatial_by_rule` links findings to spatial layers and
+`report.summary` distinguishes findings, errors and incomplete
+evaluations. A not-evaluated check should not be interpreted as a pass.
+Reports include a summary and per-rule layers even for empty findings.
+
+These checks are screening tools for model data and topology; they do not
+certify the hydraulic validity of a model. See the database access notes
+below for snapshot and source-file constraints.
+
+---
 
 ## 1. Read a MIKE+ model
 
@@ -511,4 +664,4 @@ The history file persists across Python sessions. Keep it backed up alongside yo
 - [`mike_plus_versioning.py`](mike_plus_versioning.py) — separate, checkpoint-based change history.
 - [`spatialite_blob.py`](spatialite_blob.py) — low-level SpatiaLite geometry decoding used by the reader.
 
-**Target location:** `source/kalden/core/mike/README.md` on `dev-codex`.
+[Back to core](../README.md) · [Back to Kalden](../../../../README.md)
