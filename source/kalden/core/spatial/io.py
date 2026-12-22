@@ -2,9 +2,88 @@ import os
 import fiona
 import geopandas as gpd
 import sqlite3
+import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import Optional, Union
 from importlib.resources import files
+
+PathLike = Union[str, Path]
+
+
+def list_spatial_layers(path: PathLike) -> list[str]:
+    """Return the layer names available in a spatial data source."""
+    path = Path(path)
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Spatial file not found: {path}")
+
+    return list(fiona.listlayers(path))
+
+
+def read_spatial_file(
+    path: PathLike,
+    layer: Optional[str] = None,
+    target_crs: Optional[Union[str, int]] = None,
+) -> gpd.GeoDataFrame:
+    """
+    Read a spatial file into a GeoDataFrame.
+
+    Supports:
+    - Shapefile: .shp
+    - GeoPackage: .gpkg
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Path to the spatial file.
+    layer : str, optional
+        Layer name. Required for multi-layer GeoPackages.
+    target_crs : str or int, optional
+        CRS to reproject to after reading, e.g. "EPSG:2056".
+
+    Returns
+    -------
+    geopandas.GeoDataFrame
+    """
+    path = Path(path)
+
+    if not path.exists():
+        raise FileNotFoundError(f"Spatial file not found: {path}")
+
+    suffix = path.suffix.lower()
+
+    if suffix == ".shp":
+        gdf = gpd.read_file(path)
+
+    elif suffix == ".gpkg":
+        if layer is None:
+            layers = list_spatial_layers(path)
+
+            if len(layers) == 1:
+                layer = layers[0]
+            else:
+                raise ValueError(
+                    "GeoPackage contains multiple layers. "
+                    f"Please specify one of: {layers}"
+                )
+
+        gdf = gpd.read_file(path, layer=layer)
+
+    else:
+        raise ValueError(
+            f"Unsupported spatial file type '{suffix}'. "
+            "Supported types are .shp and .gpkg."
+        )
+
+    if gdf.crs is None:
+        raise ValueError(f"Spatial file has no CRS: {path}")
+
+    if target_crs is not None:
+        gdf = gdf.to_crs(target_crs)
+
+    return gdf
 
 def export_gdf(gdf, export_path, layer_name=None, export_file_type="gpkg", overwrite=False):
   """
@@ -27,31 +106,25 @@ def export_gdf(gdf, export_path, layer_name=None, export_file_type="gpkg", overw
           return False
       return layer_name in fiona.listlayers(gpkg_path)
 
-  def delete_gpkg_layer(gpkg_path, layer_name):
-      """
-      Delete a specific layer from a GeoPackage.
+  def replace_gpkg_layer(gpkg_path, layer_name):
+      """Replace one layer on a temporary copy, then swap it into place."""
+      gpkg_path = Path(gpkg_path)
+      handle, temp_name = tempfile.mkstemp(
+          prefix=f".{gpkg_path.stem}_",
+          suffix=".gpkg",
+          dir=gpkg_path.parent,
+      )
+      os.close(handle)
+      temp_path = Path(temp_name)
+      temp_path.unlink(missing_ok=True)
 
-      Note:
-          This follows the same approach as your original method.
-          For more complete GeoPackage layer management, GDAL/OGR-based
-          deletion can be more robust.
-      """
-      if not os.path.exists(gpkg_path):
-          return False
-
-      if layer_name not in fiona.listlayers(gpkg_path):
-          return False
-
-      import sqlite3
-      con = sqlite3.connect(gpkg_path)
       try:
-          con.execute(f'DROP TABLE IF EXISTS "{layer_name}"')
-          con.commit()
+          shutil.copy2(gpkg_path, temp_path)
+          fiona.remove(temp_path, layer=layer_name, driver="GPKG")
+          gdf.to_file(temp_path, layer=layer_name, mode="w", driver="GPKG")
+          temp_path.replace(gpkg_path)
       finally:
-          con.close()
-
-      print(f"Deleted layer: {layer_name}")
-      return True
+          temp_path.unlink(missing_ok=True)
 
   def delete_shapefile(shp_path):
       """
@@ -104,9 +177,9 @@ def export_gdf(gdf, export_path, layer_name=None, export_file_type="gpkg", overw
                   return False
 
               if layer_already_exists and overwrite:
-                  delete_gpkg_layer(export_path, layer_name)
-
-              gdf.to_file(export_path, layer=layer_name, mode="w", driver="GPKG")
+                  replace_gpkg_layer(export_path, layer_name)
+              else:
+                  gdf.to_file(export_path, layer=layer_name, mode="w", driver="GPKG")
 
           print(f"✓ Exported: {export_path} - {layer_name}")
           return True
@@ -166,7 +239,7 @@ def list_builtin_qml_styles(with_extension=False, print_styles=True):
             print("No built-in QML styles found.")
 
     return styles
-  
+        
 def insert_qml_style_into_gpkg(
     gpkg_path,
     layer_name,
@@ -178,7 +251,7 @@ def insert_qml_style_into_gpkg(
     geometry_column=None,
     geometry_type=None,
     owner="",
-):
+    ):
     """
     Insert an existing QML style into a GeoPackage's QGIS layer_styles table.
     The QML style can be provided either as:
@@ -205,6 +278,7 @@ def insert_qml_style_into_gpkg(
     Returns:
         bool
     """
+
     # Validate style source
     if qml_path is None and builtin_style is None:
         raise ValueError("Provide either qml_path or builtin_style.")
@@ -240,6 +314,12 @@ def insert_qml_style_into_gpkg(
 
         if style_name is None:
             style_name = Path(qml_filename).stem
+
+    gpkg_path = Path(gpkg_path)
+    if not gpkg_path.is_file():
+        raise FileNotFoundError(f"GeoPackage not found: {gpkg_path}")
+    if gpkg_path.suffix.lower() != ".gpkg":
+        raise ValueError(f"Expected a .gpkg file, got: {gpkg_path}")
 
     con = sqlite3.connect(gpkg_path)
     cur = con.cursor()
@@ -304,6 +384,14 @@ def insert_qml_style_into_gpkg(
                 update_time DATETIME DEFAULT CURRENT_TIMESTAMP,
                 type TEXT
             )
+            """
+        )
+
+        # Optional but useful indexes
+        cur.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_layer_styles_lookup
+            ON layer_styles (f_table_name, f_geometry_column, styleName)
             """
         )
 

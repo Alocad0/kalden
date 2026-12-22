@@ -23,8 +23,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 import os
+from importlib.resources import as_file, files
 from os import PathLike as OsPathLike
 from pathlib import Path
+from shutil import copy2
 import tempfile
 
 import mikeio
@@ -622,7 +624,25 @@ class Dfs0:
         output_items = self._validate_item_count(dataset, items)
         dataframe = dataset.to_dataframe(unit_in_name=False, round_time=False)
         rebuilt = mikeio.from_pandas(dataframe, items=output_items)
-        rebuilt.to_dfs(target, title=source.stem if title is None else title, **kwargs)
+
+        handle, temp_name = tempfile.mkstemp(
+            prefix=f".{target.stem}_",
+            suffix=".dfs0",
+            dir=target.parent,
+        )
+        os.close(handle)
+        temp_target = Path(temp_name)
+        temp_target.unlink(missing_ok=True)
+
+        try:
+            rebuilt.to_dfs(
+                temp_target,
+                title=source.stem if title is None else title,
+                **kwargs,
+            )
+            temp_target.replace(target)
+        finally:
+            temp_target.unlink(missing_ok=True)
         return target
 
     def convert_to_nonequidistant(
@@ -804,3 +824,65 @@ class Dfs0:
                 findings[path] = duplicates.tolist()
 
         return findings
+
+    def plot(self, *args, **kwargs):
+      """Plot Dfs0 using DataframeUtils.plot()."""
+      from kalden.core.datascience.pandas import DataFrameUtils
+  
+      return DataFrameUtils.plot(
+          self.to_dataframe(),
+          *args,
+          **kwargs,
+      )
+
+def download_template(template_path, target_path):
+    """Copy a template file from ``kalden/templates`` to a target location.
+
+    Parameters
+    ----------
+    template_path : str or pathlib.Path
+        Path to the template file relative to ``kalden/templates``.
+
+        Example
+        -------
+        ``"file.xlsx"``
+        ``"method/file.xlsx"``
+
+    target_path : str or pathlib.Path
+        Destination path. If this is an existing directory, the template keeps
+        its original filename. Otherwise, it is copied to the given file path.
+
+    Returns
+    -------
+    pathlib.Path
+        Path to the copied template file.
+    """
+    template_path = Path(template_path)
+    target_path = Path(target_path)
+
+    if template_path.is_absolute():
+        raise ValueError(
+            "template_path must be relative to 'kalden/templates', "
+            "not an absolute path."
+        )
+
+    template_resource = files("kalden") / "templates" / template_path.as_posix()
+
+    if not template_resource.is_file():
+        raise FileNotFoundError(
+            f"Template file not found in 'kalden/templates': {template_path}"
+        )
+
+    if target_path.exists() and target_path.is_dir():
+        destination_path = target_path / template_path.name
+    elif target_path.suffix:
+        destination_path = target_path
+    else:
+        destination_path = target_path / template_path.name
+
+    destination_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with as_file(template_resource) as source_path:
+        copy2(source_path, destination_path)
+
+    return destination_path

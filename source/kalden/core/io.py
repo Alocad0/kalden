@@ -187,3 +187,4 @@ def detect_file_encoding(file_path: PathLike) -> Optional[str]:
         raw_data = f.read(1024 * 100)
         result = chardet.detect(raw_data)
     return result.get("encoding")
+

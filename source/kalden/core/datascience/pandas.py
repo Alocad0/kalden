@@ -12,10 +12,10 @@ compatibility with earlier utility-style usage.
 
 from __future__ import annotations
 
+import calendar
+import re
 import numpy as np
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
 
 __all__ = [
     "SeriesUtils",
@@ -28,6 +28,8 @@ __all__ = [
     "df_nan_summary",
     "df_check_duplicates",
     "df_time_index_summary",
+    "df_crop_to_common_index",
+    "df_convert_numeric_like_columns",
     "df_resample",
     "df_smart_resample",
     "df_detect_frequency",
@@ -352,6 +354,8 @@ class DataFrameUtils:
         )
 
         if plot:
+            import plotly.express as px
+
             fig = px.line(
                 x=deltas.index,
                 y=delta_seconds,
@@ -364,40 +368,180 @@ class DataFrameUtils:
         return summary.T
 
     @staticmethod
+    def crop_to_common_index(
+        df1: pd.DataFrame,
+        df2: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Crop two DataFrames to their common, sorted index."""
+        common_index = df1.index.intersection(df2.index).sort_values()
+    
+        return df1.loc[common_index], df2.loc[common_index]
+    
+    @staticmethod
     def convert_numeric_like_columns(
         df: pd.DataFrame,
         exclude: list[str] | None = None,
         copy: bool = True,
+        normalize_numeric_strings: bool = False,
+        decimal_separator: str = "mixed",
     ) -> pd.DataFrame:
-        """
-        Convert object/string columns to float when all non-null/non-empty
+        """Convert object/string columns to float when all non-null/non-empty
         values in the column can be converted to numeric.
+    
+        Parameters
+        ----------
+        df : pd.DataFrame
+            DataFrame to process.
+        exclude : list[str], optional
+            Columns to leave untouched.
+        copy : bool, default True
+            Whether to return a copy.
+        normalize_numeric_strings : bool, default False
+            If True, normalize numeric strings before conversion. This allows
+            values using comma or dot decimal separators, as well as common
+            thousands separators.
+        decimal_separator : {".", ",", "mixed"}, default "mixed"
+            Decimal separator strategy used when normalize_numeric_strings=True.
+            - "." assumes dot decimal and comma thousands.
+            - "," assumes comma decimal and dot thousands.
+            - "mixed" infers the decimal separator per value.
         """
         if copy:
             df = df.copy()
-
+    
         if exclude is None:
             exclude = []
-
+    
         for col in df.columns:
             if col in exclude:
                 continue
-
+    
             if not (
                 pd.api.types.is_object_dtype(df[col])
                 or pd.api.types.is_string_dtype(df[col])
             ):
                 continue
-
+    
             cleaned = df[col].replace(r"^\s*$", pd.NA, regex=True)
-            converted = pd.to_numeric(cleaned, errors="coerce")
-
+    
+            if normalize_numeric_strings:
+                numeric_input = cleaned.map(
+                    lambda value: DataFrameUtils._normalize_numeric_value(
+                        value,
+                        decimal_separator=decimal_separator,
+                    )
+                )
+            else:
+                numeric_input = cleaned
+    
+            converted = pd.to_numeric(numeric_input, errors="coerce")
             had_value = cleaned.notna()
-
+    
             if converted[had_value].notna().all():
                 df[col] = converted.astype(float)
-
+    
         return df
+
+    @staticmethod
+    def _normalize_numeric_value(value, decimal_separator: str = "mixed"):
+        """Normalize numeric strings before pd.to_numeric.
+    
+        Supports:
+        - 23.2
+        - 23,2
+        - 1,234.56
+        - 1.234,56
+        - 1 234,56
+        - 1'234.56
+    
+        Parameters
+        ----------
+        value : object
+            Cell value.
+        decimal_separator : {".", ",", "mixed"}, default "mixed"
+            Decimal separator strategy.
+            - "." assumes dot decimal and comma thousands.
+            - "," assumes comma decimal and dot thousands.
+            - "mixed" infers per value.
+        """
+        if pd.isna(value):
+            return pd.NA
+    
+        if isinstance(value, (int, float, np.number)):
+            return value
+    
+        text = str(value).strip()
+    
+        if text == "":
+            return pd.NA
+    
+        # Remove common thousands spacing separators
+        text = (
+            text.replace("\u00a0", "")
+            .replace("\u202f", "")
+            .replace(" ", "")
+            .replace("'", "")
+            .replace("’", "")
+        )
+    
+        # Support accounting-style negative values: (123,45)
+        if text.startswith("(") and text.endswith(")"):
+            text = "-" + text[1:-1]
+    
+        match = re.fullmatch(r"([+-]?)(.*?)([eE][+-]?\d+)?", text)
+    
+        if not match:
+            return text
+    
+        sign, mantissa, exponent = match.groups()
+        exponent = exponent or ""
+    
+        if not re.fullmatch(r"\d*([,.]\d*)*", mantissa):
+            return text
+    
+        def looks_like_grouped_integer(number: str, sep: str) -> bool:
+            parts = number.split(sep)
+            return (
+                len(parts) > 1
+                and parts[0].isdigit()
+                and 1 <= len(parts[0]) <= 3
+                and all(part.isdigit() and len(part) == 3 for part in parts[1:])
+            )
+    
+        has_comma = "," in mantissa
+        has_dot = "." in mantissa
+    
+        if decimal_separator not in {".", ",", "mixed"}:
+            raise ValueError('decimal_separator must be ".", "," or "mixed".')
+    
+        if decimal_separator == "mixed":
+            if has_comma and has_dot:
+                # The rightmost separator is usually the decimal mark:
+                # 1,234.56 -> dot
+                # 1.234,56 -> comma
+                decimal_mark = "," if mantissa.rfind(",") > mantissa.rfind(".") else "."
+            elif has_comma:
+                # 23,2 -> decimal comma
+                # 1,234,567 -> thousands grouping
+                decimal_mark = None if looks_like_grouped_integer(mantissa, ",") else ","
+            elif has_dot:
+                # 23.2 -> decimal dot
+                # 1.234.567 -> thousands grouping
+                decimal_mark = None if looks_like_grouped_integer(mantissa, ".") else "."
+            else:
+                decimal_mark = "."
+        else:
+            decimal_mark = decimal_separator
+    
+        if decimal_mark is None:
+            mantissa = mantissa.replace(",", "").replace(".", "")
+        elif decimal_mark == ",":
+            mantissa = mantissa.replace(".", "")
+            mantissa = mantissa.replace(",", ".")
+        else:
+            mantissa = mantissa.replace(",", "")
+    
+        return f"{sign}{mantissa}{exponent}"
 
     @staticmethod
     def resample(
@@ -425,6 +569,8 @@ class DataFrameUtils:
             raise ValueError(f"Interpolation failed: {exc}") from exc
 
         if plot:
+            import plotly.graph_objects as go
+
             if plot_column == "":
                 raise ValueError("'plot_column' must be specified")
             if plot_column not in df.columns:
@@ -470,7 +616,25 @@ class DataFrameUtils:
         except Exception as exc:
             raise ValueError(f"Failed to detect frequency: {exc}") from exc
 
-        tgt_td = pd.tseries.frequencies.to_offset(target_freq).delta
+        target_offset = pd.tseries.frequencies.to_offset(target_freq)
+
+        inferred_frequency = None
+        if len(df.index) >= 3:
+            try:
+                inferred_frequency = pd.infer_freq(df.index)
+            except ValueError:
+                inferred_frequency = None
+
+        if inferred_frequency is not None:
+            source_offset = pd.tseries.frequencies.to_offset(inferred_frequency)
+            if source_offset == target_offset:
+                return df.copy()
+
+        anchor = df.index[len(df.index) // 2]
+        tgt_td = (anchor + target_offset) - anchor
+
+        if tgt_td <= pd.Timedelta(0):
+            raise ValueError(f"target_freq must advance time, got {target_freq!r}")
 
         if src_td == tgt_td:
             return df.copy()
@@ -495,39 +659,243 @@ class DataFrameUtils:
         return df.reindex(full_idx)
 
     @staticmethod
-    def duplicate_year(df: pd.DataFrame, start_year: int, end_year: int) -> pd.DataFrame:
-        """Duplicate a DataFrame with a DateTimeIndex across a year range."""
+    def duplicate_year(
+        df: pd.DataFrame,
+        start_year: int,
+        end_year: int,
+        leap_day: str = "drop",
+    ) -> pd.DataFrame:
+        """Duplicate a DataFrame across years with an explicit leap-day policy."""
+        if not isinstance(df.index, pd.DatetimeIndex):
+            raise TypeError("DataFrame index must be a pandas DateTimeIndex")
+        if start_year > end_year:
+            raise ValueError("start_year must be less than or equal to end_year")
+        if leap_day not in {"drop", "feb28", "mar1", "raise"}:
+            raise ValueError("leap_day must be one of: drop, feb28, mar1, raise")
+
         dfs = []
         for year in range(start_year, end_year + 1):
             df_copy = df.copy()
-            df_copy.index = df_copy.index.map(lambda d: d.replace(year=year))
+
+            leap_mask = (df_copy.index.month == 2) & (df_copy.index.day == 29)
+            if leap_mask.any() and not calendar.isleap(year):
+                if leap_day == "raise":
+                    raise ValueError(
+                        f"Cannot map February 29 to non-leap year {year}."
+                    )
+                if leap_day == "drop":
+                    df_copy = df_copy.loc[~leap_mask].copy()
+
+            def replace_year(timestamp):
+                if (
+                    timestamp.month == 2
+                    and timestamp.day == 29
+                    and not calendar.isleap(year)
+                ):
+                    if leap_day == "feb28":
+                        return timestamp.replace(year=year, day=28)
+                    if leap_day == "mar1":
+                        return timestamp.replace(year=year, month=3, day=1)
+                return timestamp.replace(year=year)
+
+            df_copy.index = df_copy.index.map(replace_year)
             dfs.append(df_copy)
 
-        return pd.concat(dfs)
+        if not dfs:
+            return df.iloc[0:0].copy()
+        return pd.concat(dfs).sort_index()
 
     @staticmethod
     def compute_volume(
         df: pd.DataFrame,
-        discharge_column: str = "Q",
-        volume_column: str | None = None,
-        cumsum_column: str | None = None,
-    ) -> pd.DataFrame:
-        """Add per-timestep and cumulative volume columns based on a discharge column."""
-        if volume_column is None:
-            volume_column = discharge_column + "_volume"
+        discharge_column: str | list[str] | None = "Q",
+        unit: str = "m3/s",
+        method: str = "step",
+    ) -> tuple[pd.DataFrame, pd.Series]:
+        """
+        Compute timestep, cumulative, and total volumes from discharge time series.
 
-        if cumsum_column is None:
-            cumsum_column = discharge_column + "_volume_cumsum"
+        This method integrates one or more discharge columns over time using the
+        DataFrame's DatetimeIndex. It returns both a detailed volume DataFrame and
+        the total integrated volume for each discharge column.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Input DataFrame containing discharge time series.
+
+            The DataFrame must have a pandas DatetimeIndex. The index represents
+            the timestamps of the discharge values and is sorted internally before
+            integration.
+
+        discharge_column : str, list of str, or None, default "Q"
+            Column or columns containing discharge values.
+
+            If a string is provided, only that column is integrated.
+
+            If a list of strings is provided, all listed columns are integrated.
+
+            If None is provided, all columns in the DataFrame are integrated.
+
+        unit : {"m3/s", "l/s"}, default "m3/s"
+            Unit of the discharge values.
+
+            - "m3/s" means cubic metres per second.
+            - "l/s" means litres per second.
+
+            When `unit="l/s"`, values are converted internally to m³/s before
+            integration.
+
+        method : {"step", "trapezoidal"}, default "step"
+            Integration method.
+
+            - "step"
+                Assumes each discharge value remains constant until the next
+                timestamp.
+
+                The volume assigned to timestamp `t_i` is calculated over the
+                interval `[t_i, t_{i+1})`.
+
+                The final timestamp contributes zero volume because no following
+                timestamp is available.
+
+            - "trapezoidal"
+                Assumes discharge varies linearly between consecutive timestamps.
+
+                The volume assigned to timestamp `t_i` is calculated over the
+                interval `(t_{i-1}, t_i]`, using the mean discharge between
+                `t_{i-1}` and `t_i`.
+
+                The first timestamp contributes zero volume because no previous
+                timestamp is available.
+
+        Returns
+        -------
+        volume_df : pd.DataFrame
+            DataFrame with the same DatetimeIndex as the input.
+
+            The returned DataFrame has a two-level column index:
+
+            - "volume_m3"
+                Volume per timestep, in m³.
+
+            - "cumulative_volume_m3"
+                Accumulated volume up to and including each timestep, in m³.
+
+            The second column level contains the original discharge column names.
+
+        total_volume : pd.Series
+            Total integrated volume per discharge column, in m³.
+
+            This is equivalent to:
+
+            ```
+            volume_df["volume_m3"].sum()
+            ```
+
+            or:
+
+            ```
+            volume_df["cumulative_volume_m3"].iloc[-1]
+            ```
+
+        Raises
+        ------
+        TypeError
+            If `df` is not a pandas DataFrame.
+            If `df.index` is not a pandas DatetimeIndex.
+
+        ValueError
+            If `unit` is not "m3/s" or "l/s".
+            If `method` is not "step" or "trapezoidal".
+            If one or more requested discharge columns are missing.
+
+        Notes
+        -----
+        This method does not extrapolate beyond the provided timestamps.
+
+        For the "step" method, the final discharge value is not assigned a
+        volume unless an explicit following timestamp exists. If the final value
+        should apply over a known duration, append an explicit final timestamp
+        before calling this method.
+        """
+        if not isinstance(df, pd.DataFrame):
+            raise TypeError("df must be a pandas DataFrame.")
 
         if not isinstance(df.index, pd.DatetimeIndex):
-            raise TypeError("Index must be a DatetimeIndex")
+            raise TypeError("df index must be a pandas DatetimeIndex.")
 
-        df = df.copy()
-        dt = df.index.to_series().diff().dt.total_seconds()
-        df[volume_column] = df[discharge_column] * dt
-        df.iloc[0, df.columns.get_loc(volume_column)] = float("nan")
-        df[cumsum_column] = df[volume_column].cumsum()
-        return df
+        if unit not in ["m3/s", "l/s"]:
+            raise ValueError('unit must be "m3/s" or "l/s".')
+
+        if method not in ["step", "trapezoidal"]:
+            raise ValueError('method must be "step" or "trapezoidal".')
+
+        df = df.sort_index().copy()
+
+        if discharge_column is None:
+            discharge = df.copy()
+        else:
+            if isinstance(discharge_column, str):
+                discharge_columns = [discharge_column]
+            else:
+                discharge_columns = list(discharge_column)
+
+            missing_columns = [
+                column for column in discharge_columns if column not in df.columns
+            ]
+
+            if missing_columns:
+                raise ValueError(
+                    "The following discharge columns are missing from df: "
+                    f"{missing_columns}"
+                )
+
+            discharge = df[discharge_columns].copy()
+
+        if unit == "l/s":
+            discharge = discharge / 1000
+
+        if method == "step":
+            dt_seconds = (
+                discharge.index
+                .to_series()
+                .diff()
+                .dt.total_seconds()
+                .shift(-1)
+                .fillna(0)
+            )
+
+            volume_per_timestep = discharge.multiply(dt_seconds, axis=0)
+
+        else:
+            dt_seconds = (
+                discharge.index
+                .to_series()
+                .diff()
+                .dt.total_seconds()
+                .fillna(0)
+            )
+
+            mean_discharge = (discharge + discharge.shift(1)) / 2
+            volume_per_timestep = (
+                mean_discharge
+                .multiply(dt_seconds, axis=0)
+                .fillna(0)
+            )
+
+        cumulative_volume = volume_per_timestep.cumsum()
+        total_volume = volume_per_timestep.sum()
+
+        volume_df = pd.concat(
+            {
+                "volume_m3": volume_per_timestep,
+                "cumulative_volume_m3": cumulative_volume,
+            },
+            axis=1,
+        )
+
+        return volume_df, total_volume
 
     @staticmethod
     def split_column_by_distribution(
@@ -584,34 +952,114 @@ class DataFrameUtils:
         title: str = "",
         xlabel: str = "",
         ylabel: str = "",
+        library: str = "plotly",
     ):
-        """Plot selected DataFrame columns with Plotly."""
+        """
+        Plot selected DataFrame columns using Plotly or Matplotlib.
+    
+        Parameters
+        ----------
+        df : pd.DataFrame
+            DataFrame whose index is used as the x-axis.
+        columns : list or str or None
+            Columns to plot. Defaults to all numeric columns.
+        mode : str
+            "lines", "markers", or "lines+markers".
+        traces_names : list or None
+            Custom names for plotted series.
+        title, xlabel, ylabel : str
+            Plot title and axis labels.
+        library : str
+            "plotly" (default) or "matplotlib".
+    
+        Returns
+        -------
+        plotly.graph_objects.Figure or matplotlib.figure.Figure
+        """
+        if columns is None or (
+            not isinstance(columns, str) and len(columns) == 0
+        ):
+            columns = df.select_dtypes(
+                include="number"
+            ).columns.tolist()
+        elif isinstance(columns, str):
+            columns = [columns]
+        else:
+            columns = list(columns)
+    
         if not columns:
-            columns = df.select_dtypes(include="number").columns.tolist()
-
-        fig = go.Figure()
-
-        for col_idx, col in enumerate(columns):
-            trace_name = traces_names[col_idx] if traces_names is not None else col
-            fig.add_trace(
-                go.Scatter(
-                    x=df.index,
-                    y=df[col],
-                    name=trace_name,
-                    connectgaps=False,
-                    mode=mode,
-                )
+            raise ValueError("No columns available to plot.")
+    
+        if mode not in ("lines", "markers", "lines+markers"):
+            raise ValueError(f"Invalid mode: {mode}")
+    
+        if traces_names is None:
+            traces_names = [str(col) for col in columns]
+        elif len(traces_names) != len(columns):
+            raise ValueError(
+                "traces_names must match the number of columns."
             )
-
-        fig.update_layout(
-            xaxis_title=xlabel,
-            yaxis_title=ylabel,
-            template="plotly_white",
-            legend_title="Variables",
-            title=title,
-        )
-
-        return fig
+    
+        library = library.lower()
+    
+        if library == "plotly":
+            import plotly.graph_objects as go
+    
+            fig = go.Figure()
+    
+            for col, name in zip(columns, traces_names):
+                fig.add_trace(
+                    go.Scatter(
+                        x=df.index,
+                        y=df[col],
+                        name=name,
+                        connectgaps=False,
+                        mode=mode,
+                    )
+                )
+    
+            fig.update_layout(
+                xaxis_title=xlabel,
+                yaxis_title=ylabel,
+                template="plotly_white",
+                legend_title="Variables",
+                title=title,
+            )
+    
+            return fig
+    
+        elif library == "matplotlib":
+            import matplotlib.pyplot as plt
+    
+            fig, ax = plt.subplots()
+    
+            linestyle = "-" if "lines" in mode else "None"
+            marker = "o" if "markers" in mode else None
+    
+            for col, name in zip(columns, traces_names):
+                ax.plot(
+                    df.index,
+                    df[col],
+                    label=name,
+                    linestyle=linestyle,
+                    marker=marker,
+                )
+    
+            ax.set(
+                title=title,
+                xlabel=xlabel,
+                ylabel=ylabel,
+            )
+            ax.legend(title="Variables")
+            fig.tight_layout()
+    
+            return fig
+    
+        else:
+            raise ValueError(
+                f"Unsupported library: {library}. "
+                "Choose 'plotly' or 'matplotlib'."
+            )
 
     @staticmethod
     def columns_to_numeric(df: pd.DataFrame, copy: bool = True) -> pd.DataFrame:
@@ -663,12 +1111,26 @@ def df_time_index_summary(df, plot=False):
     """Compatibility wrapper for ``DataFrameUtils.time_index_summary()``."""
     return DataFrameUtils.time_index_summary(df, plot=plot)
 
-def df_convert_numeric_like_columns(df, exclude=None, copy=True):
-    """Compatibility wrapper for ``DataFrameUtils.convert_numeric_like_columns()``."""
+
+def df_crop_to_common_index(df1, df2):
+    """Compatibility wrapper for ``DataFrameUtils.crop_to_common_index()``."""
+    return DataFrameUtils.crop_to_common_index(df1, df2)
+
+
+def df_convert_numeric_like_columns(
+    df,
+    exclude=None,
+    copy=True,
+    normalize_numeric_strings=False,
+    decimal_separator="mixed",
+):
+    """Compatibility wrapper for DataFrameUtils.convert_numeric_like_columns()."""
     return DataFrameUtils.convert_numeric_like_columns(
         df,
         exclude=exclude,
         copy=copy,
+        normalize_numeric_strings=normalize_numeric_strings,
+        decimal_separator=decimal_separator,
     )
 
 def df_resample(
@@ -715,18 +1177,28 @@ def df_reindex_to_hourly(df):
     return DataFrameUtils.reindex_to_hourly(df)
 
 
-def df_duplicate_year(df, start_year, end_year):
+def df_duplicate_year(df, start_year, end_year, leap_day="drop"):
     """Compatibility wrapper for ``DataFrameUtils.duplicate_year()``."""
-    return DataFrameUtils.duplicate_year(df, start_year=start_year, end_year=end_year)
+    return DataFrameUtils.duplicate_year(
+        df,
+        start_year=start_year,
+        end_year=end_year,
+        leap_day=leap_day,
+    )
 
 
-def df_compute_volume(df, discharge_column="Q", volume_column=None, cumsum_column=None):
+def df_compute_volume(
+    df,
+    discharge_column="Q",
+    unit="m3/s",
+    method="step",
+):
     """Compatibility wrapper for ``DataFrameUtils.compute_volume()``."""
     return DataFrameUtils.compute_volume(
         df,
         discharge_column=discharge_column,
-        volume_column=volume_column,
-        cumsum_column=cumsum_column,
+        unit=unit,
+        method=method,
     )
 
 
@@ -765,7 +1237,6 @@ def df_split_column_equally(
         decimals=decimals,
     )
 
-
 def df_plot(
     df,
     columns=None,
@@ -774,8 +1245,9 @@ def df_plot(
     title="",
     xlabel="",
     ylabel="",
+    library="plotly",
 ):
-    """Compatibility wrapper for ``DataFrameUtils.plot()``."""
+    """Compatibility wrapper for DataFrameUtils.plot()."""
     return DataFrameUtils.plot(
         df,
         columns=columns,
@@ -784,8 +1256,8 @@ def df_plot(
         title=title,
         xlabel=xlabel,
         ylabel=ylabel,
+        library=library,
     )
-
 
 def df_columns_to_numeric(df, copy=True):
     """Compatibility wrapper for ``DataFrameUtils.columns_to_numeric()``."""

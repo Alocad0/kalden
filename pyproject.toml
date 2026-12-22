@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kalden"
-version = "0.1.5"
+version = "0.2.0"
 description = "Utilities"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 
 dependencies = [
     "ezdxf",
@@ -17,8 +17,10 @@ dependencies = [
     "numpy",
     "plotly",
     "mikeio",
+    "mikeio1d",
     "fiona",
     "chardet",
+    "openpyxl",
     "tqdm",
     "networkx",
     "matplotlib",
@@ -31,6 +33,14 @@ plot-export = [
 mikeplus = [
     "mikeplus",
 ]
+widgets = [
+    "ipywidgets",
+    "IPython",
+]
+maps = [
+    "folium",
+    "mapclassify",
+]
 dev = [
     "pytest",
     "build",
@@ -39,9 +49,14 @@ dev = [
 
 [tool.setuptools]
 package-dir = {"" = "source"}
+include-package-data = true
 
 [tool.setuptools.package-data]
 "kalden.styles" = ["*.qml"]
+"kalden" = [
+    "templates/*",
+    "templates/**/*",
+]
 
 [tool.setuptools.packages.find]
 where = ["source"]
