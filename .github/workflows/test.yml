@@ -2,7 +2,9 @@ name: Test Python package
 
 on:
   push:
-    branches: [main, 0.2.0-dev0]
+    branches:
+      - main
+      - '*-dev0'
   pull_request:
   workflow_dispatch:
 
