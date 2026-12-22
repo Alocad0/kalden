@@ -2,7 +2,7 @@ name: Test Python package
 
 on:
   push:
-    branches: [dev, dev-codex]
+    branches: [main, 0.2.0-dev0]
   pull_request:
   workflow_dispatch:
 
